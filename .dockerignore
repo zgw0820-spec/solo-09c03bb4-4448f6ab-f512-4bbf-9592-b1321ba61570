@@ -1,0 +1,20 @@
+# Keep the Docker build context small: the image only needs the dependency
+# manifest and the app package (see Dockerfile).
+.git
+.gitignore
+.venv
+.run
+.pytest_cache
+__pycache__
+**/__pycache__
+*.pyc
+*.pyo
+.env
+tests
+scripts
+examples
+docs
+README.md
+docker-compose.yml
+Dockerfile
+.dockerignore

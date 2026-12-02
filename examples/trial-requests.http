@@ -1,0 +1,245 @@
+# Trial (canary) API requests for the route release control plane.
+# Use with the VS Code REST Client extension, or copy the curl commands.
+#
+#   docker compose up --build -d
+#
+# The trial target is the Compose Envoy node "edge-proxy-1" (ingress :10000,
+# admin :9901).  A second Envoy "edge-proxy-2" listens on :10001 / admin :9902.
+
+@base = http://localhost:8000
+@envoy1 = http://localhost:10000
+@envoy2 = http://localhost:10001
+@admin1 = http://localhost:9901
+@admin2 = http://localhost:9902
+@cand = cand-demo-1
+
+### Baseline: official table and the trial proxy's on-call view
+GET {{base}}/route-table
+
+GET {{base}}/proxies/edge-proxy-1/versions
+
+### Start a trial: proxy id + candidate version + COMPLETE route table.
+### The candidate is sent to edge-proxy-1 only.  The server also stamps the
+### x-route-version response header with the candidate version.
+POST {{base}}/trials
+Content-Type: application/json
+
+{
+  "proxy_id": "edge-proxy-1",
+  "candidate_version": "{{cand}}",
+  "table": {
+    "name": "local_route",
+    "virtual_hosts": [
+      {
+        "name": "demo",
+        "domains": ["*"],
+        "response_headers_to_add": [
+          {"header": {"key": "x-route-version", "value": "{{cand}}"}}
+        ],
+        "routes": [
+          {
+            "name": "api",
+            "match": {"prefix": "/api"},
+            "route": {"cluster": "demo_upstream", "prefix_rewrite": "/upstream"}
+          },
+          {
+            "name": "canary-marker",
+            "match": {"prefix": "/canary"},
+            "direct_response": {"status": 200, "body": {"inline_string": "canary candidate\n"}}
+          },
+          {
+            "name": "healthz",
+            "match": {"prefix": "/healthz"},
+            "direct_response": {"status": 200, "body": {"inline_string": "ok\n"}}
+          }
+        ]
+      }
+    ]
+  }
+}
+
+### Poll the active trial until "promotable": true (Envoy ACKed on its current
+### connection).  delivery is "pending" -> "confirmed" (or "rejected").
+GET {{base}}/trials/active
+
+### Trial history (promoted / withdrawn / superseded records kept here)
+GET {{base}}/trials
+
+### The trial proxy is actually serving the candidate
+GET {{envoy1}}/healthz
+
+### ...and its RDS config_dump shows version_info = cand-demo-1
+GET {{admin1}}/config_dump?resource=dynamic_route_configs
+
+### Promote by candidate version.  Requires confirmed_on_current_connection;
+### pending/rejected/invalidated candidates get HTTP 409.  Afterwards the
+### candidate is the official current release and edge-proxy-2 receives it too.
+POST {{base}}/trials/promote
+Content-Type: application/json
+
+{ "candidate_version": "{{cand}}" }
+
+### Official surface now shows the promoted version; history includes it
+GET {{base}}/route-table
+GET {{base}}/versions
+
+### The second entrance caught the same version
+GET {{envoy2}}/healthz
+GET {{admin2}}/config_dump?resource=dynamic_route_configs
+
+### ------------------------------------------------------------------
+### Withdraw flow: start another candidate, then withdraw it.  The trial
+### proxy is switched back to the official table current at that moment and
+### the candidate can never be promoted.
+POST {{base}}/trials
+Content-Type: application/json
+
+{
+  "proxy_id": "edge-proxy-1",
+  "candidate_version": "cand-demo-withdraw",
+  "table": {
+    "name": "local_route",
+    "virtual_hosts": [
+      {
+        "name": "demo",
+        "domains": ["*"],
+        "response_headers_to_add": [
+          {"header": {"key": "x-route-version", "value": "cand-demo-withdraw"}}
+        ],
+        "routes": [
+          {
+            "name": "healthz",
+            "match": {"prefix": "/healthz"},
+            "direct_response": {"status": 200, "body": {"inline_string": "ok\n"}}
+          }
+        ]
+      }
+    ]
+  }
+}
+
+GET {{base}}/trials/active
+
+POST {{base}}/trials/withdraw
+Content-Type: application/json
+
+{ "candidate_version": "cand-demo-withdraw" }
+
+POST {{base}}/trials/promote
+Content-Type: application/json
+
+{ "candidate_version": "cand-demo-withdraw" }
+
+### ------------------------------------------------------------------
+### Preemption flow: a new official publish while a trial is active invalidates
+### the trial and the trial proxy falls back to the new official table.
+POST {{base}}/trials
+Content-Type: application/json
+
+{
+  "proxy_id": "edge-proxy-1",
+  "candidate_version": "cand-demo-preempt",
+  "table": {
+    "name": "local_route",
+    "virtual_hosts": [
+      {
+        "name": "demo",
+        "domains": ["*"],
+        "response_headers_to_add": [
+          {"header": {"key": "x-route-version", "value": "cand-demo-preempt"}}
+        ],
+        "routes": [
+          {
+            "name": "healthz",
+            "match": {"prefix": "/healthz"},
+            "direct_response": {"status": 200, "body": {"inline_string": "ok\n"}}
+          }
+        ]
+      }
+    ]
+  }
+}
+
+POST {{base}}/route-table
+Content-Type: application/json
+
+{
+  "version": "official-after-preempt",
+  "table": {
+    "name": "local_route",
+    "virtual_hosts": [
+      {
+        "name": "demo",
+        "domains": ["*"],
+        "response_headers_to_add": [
+          {"header": {"key": "x-route-version", "value": "official-after-preempt"}}
+        ],
+        "routes": [
+          {
+            "name": "healthz",
+            "match": {"prefix": "/healthz"},
+            "direct_response": {"status": 200, "body": {"inline_string": "ok\n"}}
+          },
+          {
+            "name": "api",
+            "match": {"prefix": "/api"},
+            "route": {"cluster": "demo_upstream", "prefix_rewrite": "/upstream"}
+          }
+        ]
+      }
+    ]
+  }
+}
+
+GET {{base}}/trials
+
+POST {{base}}/trials/promote
+Content-Type: application/json
+
+{ "candidate_version": "cand-demo-preempt" }
+
+### Rejected candidate (Envoy NACKs unknown cluster with validate_clusters)
+POST {{base}}/trials
+Content-Type: application/json
+
+{
+  "proxy_id": "edge-proxy-1",
+  "candidate_version": "cand-demo-bad",
+  "table": {
+    "name": "local_route",
+    "validate_clusters": true,
+    "virtual_hosts": [
+      {
+        "name": "demo",
+        "domains": ["*"],
+        "response_headers_to_add": [
+          {"header": {"key": "x-route-version", "value": "cand-demo-bad"}}
+        ],
+        "routes": [
+          {
+            "name": "api",
+            "match": {"prefix": "/api"},
+            "route": {"cluster": "cluster-that-does-not-exist", "prefix_rewrite": "/upstream"}
+          },
+          {
+            "name": "healthz",
+            "match": {"prefix": "/healthz"},
+            "direct_response": {"status": 200, "body": {"inline_string": "ok\n"}}
+          }
+        ]
+      }
+    ]
+  }
+}
+
+GET {{base}}/proxies/edge-proxy-1/versions
+
+POST {{base}}/trials/promote
+Content-Type: application/json
+
+{ "candidate_version": "cand-demo-bad" }
+
+POST {{base}}/trials/withdraw
+Content-Type: application/json
+
+{ "candidate_version": "cand-demo-bad" }

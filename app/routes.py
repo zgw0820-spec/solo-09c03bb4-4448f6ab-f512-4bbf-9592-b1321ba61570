@@ -7,6 +7,7 @@ ends up with the whole table.
 
 from __future__ import annotations
 
+import copy
 from typing import Any
 
 from envoy.config.route.v3 import route_pb2
@@ -96,4 +97,38 @@ def pack_route_config(config: route_pb2.RouteConfiguration) -> any_pb2.Any:
     packed = any_pb2.Any()
     packed.Pack(config)
     return packed
+
+
+# The response header the demo/curl checks use to see which version a proxy is
+# actually serving through Envoy.
+VERSION_HEADER = "x-route-version"
+
+
+def retag_table(table: dict[str, Any], version: str) -> dict[str, Any]:
+    """Return a deep copy of ``table`` whose ``x-route-version`` header equals
+    ``version``.
+
+    The header rule is updated in place when the table already carries one
+    (the tables built by :func:`default_route_table` do); otherwise the rule is
+    appended to the first virtual host.  Tables without a virtual host are
+    returned untouched and later rejected by :func:`build_route_config`.
+    """
+
+    table = copy.deepcopy(table)
+    virtual_hosts = table.get("virtual_hosts")
+    if not isinstance(virtual_hosts, list) or not virtual_hosts:
+        return table
+    vhost = virtual_hosts[0]
+    if not isinstance(vhost, dict):
+        return table
+    headers = vhost.setdefault("response_headers_to_add", [])
+    if not isinstance(headers, list):
+        return table
+    for rule in headers:
+        header = rule.get("header") if isinstance(rule, dict) else None
+        if isinstance(header, dict) and header.get("key") == VERSION_HEADER:
+            header["value"] = version
+            return table
+    headers.append({"header": {"key": VERSION_HEADER, "value": version}})
+    return table
 
